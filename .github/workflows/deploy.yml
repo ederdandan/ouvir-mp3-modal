@@ -1,0 +1,22 @@
+name: Publicar separador no Modal
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install modal
+      - name: Criar segredo da senha e publicar
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          SENHA_AMIGOS: ${{ secrets.SENHA_AMIGOS }}
+        run: |
+          modal secret create --force ouvir-mp3-senha SENHA_AMIGOS="$SENHA_AMIGOS"
+          modal deploy app.py
