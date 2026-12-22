@@ -11,7 +11,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install modal
+      - run: pip install modal "fastapi[standard]" python-multipart
       - name: Criar segredo da senha e publicar
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
