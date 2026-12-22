@@ -60,10 +60,17 @@ class Separador:
             fontes = fontes * ref.std() + ref.mean()
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+                import subprocess
                 for fonte, nome in zip(fontes, self.model.sources):
-                    caminho = os.path.join(pasta, f"{NOMES.get(nome, nome)}.wav")
-                    save_audio(fonte, caminho, samplerate=self.model.samplerate)
-                    z.write(caminho, os.path.basename(caminho))
+                    base = NOMES.get(nome, nome)
+                    wav_path = os.path.join(pasta, f"{base}.wav")
+                    mp3_path = os.path.join(pasta, f"{base}.mp3")
+                    save_audio(fonte, wav_path, samplerate=self.model.samplerate)
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-i", wav_path,
+                         "-codec:a", "libmp3lame", "-b:a", "320k", mp3_path],
+                        check=True)
+                    z.write(mp3_path, f"{base}.mp3")
             return buffer.getvalue(), time.time() - t0
 
 
