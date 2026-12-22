@@ -13,7 +13,8 @@ app = modal.App("ouvir-mp3-separador")
 imagem = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
-    .pip_install("demucs", "fastapi[standard]", "python-multipart")
+    .pip_install("numpy", "torch", "torchaudio", "demucs",
+                 "fastapi[standard]", "python-multipart")
     .run_commands(
         "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s')\""
     )
