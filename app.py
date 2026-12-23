@@ -16,11 +16,10 @@ imagem = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
     .pip_install("numpy", "torch", "torchaudio", "demucs",
-                 "faster-whisper==1.2.1", "huggingface-hub<1.0", "fastapi[standard]", "python-multipart")
+                 "openai-whisper", "fastapi[standard]", "python-multipart")
     .run_commands(
         "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s')\"",
-        "python -c \"from faster_whisper import WhisperModel; "
-        "WhisperModel('small', device='cpu', compute_type='int8')\"",
+        "python -c \"import whisper; whisper.load_model('small')\"",
     )
 )
 
@@ -107,18 +106,16 @@ class Separador:
 
     def transcrever(self, voz_wav):
         if self.whisper is None:
-            from faster_whisper import WhisperModel
-            self.whisper = WhisperModel(
-                "small", device="cuda", compute_type="float16")
-        segmentos, _ = self.whisper.transcribe(
-            voz_wav, language="pt", vad_filter=True,
-            word_timestamps=False)
+            import whisper
+            self.whisper = whisper.load_model("small", device="cuda")
+        resultado = self.whisper.transcribe(
+            voz_wav, language="pt", fp16=True)
         letra = []
-        for s in segmentos:
-            texto = s.text.strip()
+        for s in resultado["segments"]:
+            texto = s["text"].strip()
             if texto and texto not in ("♪", "♫"):
-                letra.append({"inicio": round(s.start, 2),
-                              "fim": round(s.end, 2), "texto": texto})
+                letra.append({"inicio": round(s["start"], 2),
+                              "fim": round(s["end"], 2), "texto": texto})
         return letra
 
 
