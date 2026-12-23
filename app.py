@@ -364,7 +364,9 @@ def baixar_youtube(job_id: str, url: str):
         destino = f"/trabalhos/{job_id}"
         os.makedirs(destino, exist_ok=True)
         subprocess.run(
-            ["yt-dlp", "-x", "--audio-format", "mp3",
+            ["yt-dlp", "--extractor-args",
+             "youtube:player_client=android_vr,tv,web_safari",
+             "-x", "--audio-format", "mp3",
              "--audio-quality", "192K", "--no-playlist",
              "-o", f"{destino}/musica.%(ext)s", url],
             check=True, timeout=300)
