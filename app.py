@@ -16,7 +16,7 @@ imagem = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
     .pip_install("numpy", "torch", "torchaudio", "demucs",
-                 "openai-whisper", "fastapi[standard]", "python-multipart")
+                 "openai-whisper", "yt-dlp", "fastapi[standard]", "python-multipart")
     .run_commands(
         "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s')\"",
         "python -c \"import whisper; whisper.load_model('small')\"",
@@ -158,7 +158,7 @@ async def ver_trabalho(job_id: str, x_senha: str = Header(default="")):
 async def baixar(job_id: str, nome: str,
                  x_senha: str = Header(default="")):
     conferir_senha(x_senha)
-    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json"] + [f"{n}.mp3" for n in EXTRAS]:
+    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json", "musica.mp3"] + [f"{n}.mp3" for n in EXTRAS]:
         raise HTTPException(status_code=404, detail="Arquivo invalido.")
     volume.reload()
     caminho = f"/trabalhos/{job_id}/{nome}"
@@ -353,4 +353,41 @@ async def criar_vozes(arquivo: UploadFile,
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
     gerar_vozes.spawn(job_id, dados)
+    return {"id": job_id}
+
+
+@app.function(image=imagem, timeout=900, volumes={"/trabalhos": volume})
+def baixar_youtube(job_id: str, url: str):
+    prontos = []
+    try:
+        gravar_status(job_id, "baixando do YouTube", prontos)
+        destino = f"/trabalhos/{job_id}"
+        os.makedirs(destino, exist_ok=True)
+        subprocess.run(
+            ["yt-dlp", "-x", "--audio-format", "mp3",
+             "--audio-quality", "192K", "--no-playlist",
+             "-o", f"{destino}/musica.%(ext)s", url],
+            check=True, timeout=300)
+        caminho = f"{destino}/musica.mp3"
+        with open(caminho, "rb") as f:
+            dados = f.read()
+        prontos.append("musica")
+        gravar_status(job_id, "separando", prontos)
+        Separador().separar_trabalho.remote(job_id, dados)
+    except Exception as e:  # noqa: BLE001
+        gravar_status(job_id, "erro", prontos, str(e)[:300])
+        raise
+
+
+@web.post("/youtube")
+async def criar_youtube(request: Request,
+                        x_senha: str = Header(default="")):
+    conferir_senha(x_senha)
+    dados = await request.json()
+    url = str(dados.get("url", ""))
+    if "youtube.com" not in url and "youtu.be" not in url:
+        raise HTTPException(status_code=400, detail="Link invalido.")
+    job_id = uuid.uuid4().hex[:16]
+    gravar_status(job_id, "na fila", [])
+    baixar_youtube.spawn(job_id, url)
     return {"id": job_id}
