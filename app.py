@@ -16,7 +16,7 @@ imagem = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
     .pip_install("numpy", "torch", "torchaudio", "demucs",
-                 "faster-whisper", "fastapi[standard]", "python-multipart")
+                 "faster-whisper==1.2.1", "huggingface-hub<1.0", "fastapi[standard]", "python-multipart")
     .run_commands(
         "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s')\"",
         "python -c \"from faster_whisper import WhisperModel; "
@@ -92,7 +92,10 @@ class Separador:
                     prontos.append(base)
                     gravar_status(job_id, "separando", prontos)
                 gravar_status(job_id, "letra", prontos)
-                letra = self.transcrever(voz_wav)
+                try:
+                    letra = self.transcrever(voz_wav)
+                except Exception:
+                    letra = []
                 with open(f"{destino}/letra.json", "w") as f:
                     json.dump(letra, f, ensure_ascii=False)
                 prontos.append("letra")
