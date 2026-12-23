@@ -158,7 +158,7 @@ async def ver_trabalho(job_id: str, x_senha: str = Header(default="")):
 async def baixar(job_id: str, nome: str,
                  x_senha: str = Header(default="")):
     conferir_senha(x_senha)
-    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json", "musica.mp3"] + [f"{n}.mp3" for n in EXTRAS]:
+    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json", "musica.mp3", "conferencia.json"] + [f"{n}.mp3" for n in EXTRAS]:
         raise HTTPException(status_code=404, detail="Arquivo invalido.")
     volume.reload()
     caminho = f"/trabalhos/{job_id}/{nome}"
@@ -390,4 +390,102 @@ async def criar_youtube(request: Request,
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
     baixar_youtube.spawn(job_id, url)
+    return {"id": job_id}
+
+
+# ---------- dupla conferencia da cifra ----------
+
+@app.function(image=imagem, timeout=300, volumes={"/trabalhos": volume})
+def conferir_cifra(job_id: str, harmonia_mp3: bytes, acordes: list):
+    """Segunda opiniao: croma dos instrumentos harmonicos separados,
+    comparado acorde a acorde com a analise do aparelho."""
+    import subprocess as sp
+    import tempfile
+
+    import numpy as np
+
+    prontos = []
+    try:
+        gravar_status(job_id, "conferindo", prontos)
+        with tempfile.TemporaryDirectory() as pasta:
+            entrada = f"{pasta}/harmonia.mp3"
+            with open(entrada, "wb") as f:
+                f.write(harmonia_mp3)
+            bruto = sp.run(
+                ["ffmpeg", "-v", "error", "-i", entrada,
+                 "-ac", "1", "-ar", "22050", "-f", "f32le", "-"],
+                capture_output=True, check=True).stdout
+        audio = np.frombuffer(bruto, dtype=np.float32)
+        taxa = 22050
+        # croma por FFT em janelas de 4096 com salto de 2048
+        janela = 4096
+        salto = 2048
+        hann = np.hanning(janela).astype(np.float32)
+        freqs = np.fft.rfftfreq(janela, 1 / taxa)
+        classes = np.full(len(freqs), -1)
+        validas = (freqs >= 60) & (freqs <= 2000)
+        midi = np.round(69 + 12 * np.log2(
+            np.where(validas, freqs, 440) / 440)).astype(int)
+        classes[validas] = midi[validas] % 12
+        quadros = []
+        for ini in range(0, max(1, len(audio) - janela), salto):
+            trecho = audio[ini:ini + janela]
+            if len(trecho) < janela:
+                break
+            espectro = np.abs(np.fft.rfft(trecho * hann))
+            croma = np.zeros(12, dtype=np.float64)
+            peso = np.sqrt(espectro) / (1 + freqs / 450)
+            for c in range(12):
+                croma[c] = peso[classes == c].sum()
+            quadros.append(croma)
+        quadros = np.array(quadros) if quadros else np.zeros((1, 12))
+        tipos = [("", [0, 4, 7]), ("m", [0, 3, 7]), ("7", [0, 4, 7, 10]),
+                 ("maj7", [0, 4, 7, 11]), ("m7", [0, 3, 7, 10]),
+                 ("sus4", [0, 5, 7]), ("dim", [0, 3, 6])]
+        resultado = []
+        for ac in acordes:
+            q_ini = max(0, int(float(ac["inicio"]) * taxa / salto))
+            q_fim = max(q_ini + 1, int(float(ac["fim"]) * taxa / salto))
+            croma = quadros[q_ini:min(q_fim, len(quadros))].mean(axis=0)
+            if croma.sum() > 0:
+                croma = croma / croma.sum()
+            melhor = None
+            for raiz in range(12):
+                for sufixo, intervalos in tipos:
+                    modelo = np.zeros(12)
+                    for i in intervalos:
+                        modelo[(raiz + i) % 12] = 1
+                    modelo /= modelo.sum()
+                    nota = float(np.dot(croma, modelo))
+                    if melhor is None or nota > melhor[0]:
+                        melhor = (nota, raiz, sufixo)
+            nota, raiz2, sufixo2 = melhor
+            concorda = raiz2 == int(ac["raiz"]) and sufixo2 == ac["sufixo"]
+            resultado.append({
+                "inicio": ac["inicio"], "raiz2": raiz2,
+                "sufixo2": sufixo2, "concorda": concorda,
+                "forca": round(nota, 3),
+            })
+        destino = f"/trabalhos/{job_id}"
+        os.makedirs(destino, exist_ok=True)
+        with open(f"{destino}/conferencia.json", "w") as f:
+            json.dump(resultado, f)
+        prontos.append("conferencia")
+        gravar_status(job_id, "pronto", prontos)
+    except Exception as e:  # noqa: BLE001
+        gravar_status(job_id, "erro", prontos, str(e)[:300])
+        raise
+
+
+@web.post("/conferir")
+async def criar_conferencia(request: Request,
+                            x_senha: str = Header(default="")):
+    conferir_senha(x_senha)
+    form = await request.form()
+    arquivo = form["arquivo"]
+    dados = await arquivo.read()
+    acordes = json.loads(form["acordes"])
+    job_id = uuid.uuid4().hex[:16]
+    gravar_status(job_id, "na fila", [])
+    conferir_cifra.spawn(job_id, dados, acordes)
     return {"id": job_id}
