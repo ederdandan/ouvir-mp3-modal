@@ -26,6 +26,8 @@ imagem = (
 NOMES = {"vocals": "voz", "drums": "bateria", "bass": "baixo",
          "guitar": "guitarra", "piano": "piano", "other": "outros"}
 ORDEM = ["voz", "bateria", "baixo", "guitarra", "piano", "outros"]
+EXTRAS = ["pad", "piano-gerado", "baixo-gerado", "bateria-gerada",
+          "segunda-voz", "terca-voz", "voz-grave", "voz-aguda"]
 
 
 def gravar_status(job_id, fase, prontos, erro=""):
@@ -156,7 +158,7 @@ async def ver_trabalho(job_id: str, x_senha: str = Header(default="")):
 async def baixar(job_id: str, nome: str,
                  x_senha: str = Header(default="")):
     conferir_senha(x_senha)
-    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json"]:
+    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json"] + [f"{n}.mp3" for n in EXTRAS]:
         raise HTTPException(status_code=404, detail="Arquivo invalido.")
     volume.reload()
     caminho = f"/trabalhos/{job_id}/{nome}"
@@ -173,3 +175,182 @@ async def baixar(job_id: str, nome: str,
 @modal.asgi_app()
 def api():
     return web
+
+
+# ---------- acompanhamento gerado + vozes de harmonia ----------
+
+NOTAS = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5, "F#": 6,
+         "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
+
+
+def _freq(midi):
+    return 440.0 * 2 ** ((midi - 69) / 12)
+
+
+def _tons_acorde(raiz, sufixo):
+    base = 60 + raiz
+    if sufixo.startswith("m") and not sufixo.startswith("maj"):
+        intervalos = [0, 3, 7]
+    elif sufixo == "dim":
+        intervalos = [0, 3, 6]
+    elif sufixo == "sus4":
+        intervalos = [0, 5, 7]
+    else:
+        intervalos = [0, 4, 7]
+    if sufixo in ("7", "m7"):
+        intervalos.append(10)
+    if sufixo == "maj7":
+        intervalos.append(11)
+    return [base + i for i in intervalos]
+
+
+@app.function(image=imagem, timeout=300, volumes={"/trabalhos": volume})
+def gerar_acompanhamento(job_id: str, dados: dict):
+    import numpy as np
+
+    prontos = []
+    try:
+        gravar_status(job_id, "gerando", prontos)
+        taxa = 44100
+        duracao = float(dados["duracao"])
+        n = int(duracao * taxa)
+        pad = np.zeros(n, dtype=np.float32)
+        piano = np.zeros(n, dtype=np.float32)
+        baixo = np.zeros(n, dtype=np.float32)
+        bateria = np.zeros(n, dtype=np.float32)
+        acordes = dados["acordes"]
+        batidas = dados.get("batidas", [])
+        rng = np.random.default_rng(7)
+        for ac in acordes:
+            ini = int(float(ac["inicio"]) * taxa)
+            fim = min(n, int(float(ac["fim"]) * taxa))
+            if fim <= ini:
+                continue
+            tons = _tons_acorde(int(ac["raiz"]), ac.get("sufixo", ""))
+            t = np.arange(fim - ini) / taxa
+            envelope = np.minimum(1, np.minimum(t / 0.4,
+                                                (t[-1] - t) / 0.4 + 0.01))
+            for midi in tons:
+                f = _freq(midi)
+                # pad: harmonicos suaves com leve desafinacao
+                onda = (np.sin(2 * np.pi * f * t)
+                        + 0.5 * np.sin(2 * np.pi * f * 2 * t)
+                        + 0.25 * np.sin(2 * np.pi * f * 3.003 * t))
+                pad[ini:fim] += (onda * envelope * 0.10).astype(np.float32)
+                # piano: ataque nas batidas dentro do acorde
+                for b in batidas:
+                    if ac["inicio"] <= b < ac["fim"]:
+                        bi = int(b * taxa)
+                        comp = min(int(1.2 * taxa), n - bi)
+                        tt = np.arange(comp) / taxa
+                        nota = (np.sin(2 * np.pi * f * tt)
+                                + 0.6 * np.sin(2 * np.pi * f * 2 * tt)
+                                + 0.3 * np.sin(2 * np.pi * f * 3 * tt))
+                        piano[bi:bi + comp] += (
+                            nota * np.exp(-tt * 3.5) * 0.12).astype(np.float32)
+            # baixo: fundamental uma oitava abaixo, pulso por batida
+            f_baixo = _freq(tons[0] - 24)
+            for b in batidas:
+                if ac["inicio"] <= b < ac["fim"]:
+                    bi = int(b * taxa)
+                    comp = min(int(0.45 * taxa), n - bi)
+                    tt = np.arange(comp) / taxa
+                    baixo[bi:bi + comp] += (
+                        (np.sin(2 * np.pi * f_baixo * tt)
+                         + 0.3 * np.sin(4 * np.pi * f_baixo * tt))
+                        * np.exp(-tt * 4) * 0.35).astype(np.float32)
+        # bateria: bumbo no 1 e 3, caixa no 2 e 4, chimbal em toda batida
+        for i, b in enumerate(batidas):
+            bi = int(b * taxa)
+            comp = min(int(0.25 * taxa), n - bi)
+            tt = np.arange(comp) / taxa
+            if i % 2 == 0:
+                bateria[bi:bi + comp] += (
+                    np.sin(2 * np.pi * (120 - 60 * tt) * tt)
+                    * np.exp(-tt * 14) * 0.7).astype(np.float32)
+            else:
+                bateria[bi:bi + comp] += (
+                    rng.standard_normal(comp)
+                    * np.exp(-tt * 22) * 0.28).astype(np.float32)
+            comp_h = min(int(0.06 * taxa), n - bi)
+            tt_h = np.arange(comp_h) / taxa
+            bateria[bi:bi + comp_h] += (
+                rng.standard_normal(comp_h)
+                * np.exp(-tt_h * 90) * 0.10).astype(np.float32)
+        destino = f"/trabalhos/{job_id}"
+        os.makedirs(destino, exist_ok=True)
+        for nome, faixa in [("pad", pad), ("piano-gerado", piano),
+                            ("baixo-gerado", baixo),
+                            ("bateria-gerada", bateria)]:
+            faixa = np.clip(faixa, -0.95, 0.95)
+            estereo = np.stack([faixa, faixa], axis=1)
+            bruto = (estereo * 32767).astype("<i2").tobytes()
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "s16le",
+                 "-ar", str(taxa), "-ac", "2", "-i", "-",
+                 "-codec:a", "libmp3lame", "-b:a", "192k",
+                 f"{destino}/{nome}.mp3"],
+                input=bruto, check=True)
+            prontos.append(nome)
+            gravar_status(job_id, "gerando", prontos)
+        gravar_status(job_id, "pronto", prontos)
+    except Exception as e:  # noqa: BLE001
+        gravar_status(job_id, "erro", prontos, str(e)[:300])
+        raise
+
+
+@app.function(image=imagem, timeout=300, volumes={"/trabalhos": volume})
+def gerar_vozes(job_id: str, voz_mp3: bytes):
+    prontos = []
+    try:
+        gravar_status(job_id, "gerando", prontos)
+        destino = f"/trabalhos/{job_id}"
+        os.makedirs(destino, exist_ok=True)
+        entrada = f"{destino}/voz-entrada.mp3"
+        with open(entrada, "wb") as f:
+            f.write(voz_mp3)
+        # harmonias e troca de registro com formante (rubberband)
+        variantes = [
+            ("segunda-voz", 4),    # terca maior acima
+            ("terca-voz", 7),      # quinta acima
+            ("voz-grave", -5),     # mais masculina/grave
+            ("voz-aguda", 5),      # mais feminina/aguda
+        ]
+        for nome, semitons in variantes:
+            fator = 2 ** (semitons / 12)
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", entrada,
+                 "-af", f"rubberband=pitch={fator:.4f}:formant=preserved",
+                 "-codec:a", "libmp3lame", "-b:a", "192k",
+                 f"{destino}/{nome}.mp3"], check=True)
+            prontos.append(nome)
+            gravar_status(job_id, "gerando", prontos)
+        gravar_status(job_id, "pronto", prontos)
+    except Exception as e:  # noqa: BLE001
+        gravar_status(job_id, "erro", prontos, str(e)[:300])
+        raise
+
+
+
+
+
+@web.post("/acompanhamento")
+async def criar_acompanhamento(request: Request,
+                               x_senha: str = Header(default="")):
+    conferir_senha(x_senha)
+    dados = await request.json()
+    job_id = uuid.uuid4().hex[:16]
+    gravar_status(job_id, "na fila", [])
+    gerar_acompanhamento.spawn(job_id, dados)
+    return {"id": job_id}
+
+
+@web.post("/vozes")
+async def criar_vozes(arquivo: UploadFile,
+                      x_senha: str = Header(default="")):
+    conferir_senha(x_senha)
+    dados = await arquivo.read()
+    job_id = uuid.uuid4().hex[:16]
+    gravar_status(job_id, "na fila", [])
+    gerar_vozes.spawn(job_id, dados)
+    return {"id": job_id}
