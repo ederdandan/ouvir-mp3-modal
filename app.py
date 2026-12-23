@@ -94,8 +94,9 @@ class Separador:
                 gravar_status(job_id, "letra", prontos)
                 try:
                     letra = self.transcrever(voz_wav)
-                except Exception:
-                    letra = []
+                except Exception as e:
+                    letra = [{"inicio": 0, "fim": 0,
+                              "texto": f"[letra falhou: {e}]"[:200]}]
                 with open(f"{destino}/letra.json", "w") as f:
                     json.dump(letra, f, ensure_ascii=False)
                 prontos.append("letra")
