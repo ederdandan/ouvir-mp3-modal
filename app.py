@@ -135,7 +135,7 @@ async def criar_trabalho(arquivo: UploadFile,
                          x_senha: str = Header(default="")):
     conferir_senha(x_senha)
     dados = await arquivo.read()
-    if len(dados) > 30 * 1024 * 1024:
+    if len(dados) > 90 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Arquivo maior que 30 MB.")
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
