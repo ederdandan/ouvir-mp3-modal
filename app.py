@@ -385,7 +385,7 @@ async def criar_youtube(request: Request,
     conferir_senha(x_senha)
     dados = await request.json()
     url = str(dados.get("url", ""))
-    if "youtube.com" not in url and "youtu.be" not in url:
+    if not url.startswith("http"):
         raise HTTPException(status_code=400, detail="Link invalido.")
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
