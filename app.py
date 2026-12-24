@@ -18,14 +18,23 @@ imagem = (
     .pip_install("numpy", "torch", "torchaudio", "demucs",
                  "openai-whisper", "yt-dlp", "fastapi[standard]", "python-multipart")
     .run_commands(
-        "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s')\"",
+        "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s'); get_model('htdemucs')\"",
         "python -c \"import whisper; whisper.load_model('small')\"",
     )
 )
 
 NOMES = {"vocals": "voz", "drums": "bateria", "bass": "baixo",
          "guitar": "guitarra", "piano": "piano", "other": "outros"}
-ORDEM = ["voz", "bateria", "baixo", "guitarra", "piano", "outros"]
+ORDEM = ["voz", "bateria", "baixo", "guitarra", "piano", "outros",
+         "cordas", "acompanhamento", "resto"]
+# modo -> (modelo, saidas). Violao e viola nao se separam entre si:
+# os dois caem juntos em "cordas" (guitar+other do modelo de 6 trilhas).
+MODOS = {
+    "voz-violao": ("htdemucs", ["voz", "acompanhamento"]),
+    "voz-cordas": ("htdemucs_6s", ["voz", "cordas", "resto"]),
+    "banda": ("htdemucs_6s",
+              ["voz", "bateria", "baixo", "guitarra", "piano", "outros"]),
+}
 EXTRAS = ["pad", "piano-gerado", "baixo-gerado", "bateria-gerada",
           "segunda-voz", "terca-voz", "voz-grave", "voz-aguda"]
 
@@ -38,25 +47,38 @@ def gravar_status(job_id, fase, prontos, erro=""):
     volume.commit()
 
 
-@app.cls(image=imagem, gpu="T4", timeout=900, scaledown_window=60,
+@app.cls(image=imagem, gpu="T4", timeout=900, scaledown_window=180,
          max_containers=1, volumes={"/trabalhos": volume})
 class Separador:
     @modal.enter()
     def carregar(self):
-        from demucs.pretrained import get_model
-        self.model = get_model("htdemucs_6s")
-        self.model.cuda().eval()
+        self.modelos = {}
         self.whisper = None
 
+    def modelo(self, nome):
+        if nome not in self.modelos:
+            from demucs.pretrained import get_model
+            m = get_model(nome)
+            m.cuda().eval()
+            self.modelos[nome] = m
+        return self.modelos[nome]
+
     @modal.method()
-    def separar_trabalho(self, job_id: str, dados: bytes):
+    def separar_trabalho(self, job_id: str, dados: bytes,
+                         modo: str = "banda"):
         import tempfile
+        from concurrent.futures import ThreadPoolExecutor
 
         import torch
         from demucs.apply import apply_model
         from demucs.audio import AudioFile, save_audio
 
+        if modo not in MODOS:
+            modo = "banda"
+        nome_modelo, saidas = MODOS[modo]
+        model = self.modelo(nome_modelo)
         prontos = []
+        t0 = time.time()
         try:
             gravar_status(job_id, "separando", prontos)
             with tempfile.TemporaryDirectory() as pasta:
@@ -64,34 +86,61 @@ class Separador:
                 with open(entrada, "wb") as f:
                     f.write(dados)
                 wav = AudioFile(entrada).read(
-                    streams=0, samplerate=self.model.samplerate,
-                    channels=self.model.audio_channels)
+                    streams=0, samplerate=model.samplerate,
+                    channels=model.audio_channels)
                 ref = wav.mean(0)
                 wav = (wav - ref.mean()) / (ref.std() + 1e-8)
                 with torch.no_grad():
                     fontes = apply_model(
-                        self.model, wav[None].cuda(),
-                        device="cuda", progress=False)[0].cpu()
+                        model, wav[None].cuda(), device="cuda",
+                        overlap=0.1 if modo == "voz-violao" else 0.25,
+                        progress=False)[0].cpu()
                 fontes = fontes * ref.std() + ref.mean()
+                por_nome = {NOMES[n]: f
+                            for f, n in zip(fontes, model.sources)}
+                if modo == "voz-violao":
+                    faixas = {
+                        "voz": por_nome["voz"],
+                        "acompanhamento": sum(
+                            f for n, f in por_nome.items() if n != "voz"),
+                    }
+                elif modo == "voz-cordas":
+                    faixas = {
+                        "voz": por_nome["voz"],
+                        "cordas": por_nome["guitarra"] + por_nome["outros"],
+                        "resto": (por_nome["bateria"] + por_nome["baixo"]
+                                  + por_nome["piano"]),
+                    }
+                else:
+                    faixas = {n: por_nome[n] for n in saidas}
                 destino = f"/trabalhos/{job_id}"
                 os.makedirs(destino, exist_ok=True)
-                voz_wav = None
-                # voz primeiro: a pessoa ja ouve enquanto o resto chega
-                pares = sorted(zip(fontes, self.model.sources),
-                               key=lambda p: ORDEM.index(NOMES[p[1]]))
-                for fonte, nome in pares:
-                    base = NOMES[nome]
+                voz_wav = os.path.join(pasta, "voz.wav")
+                save_audio(faixas["voz"], voz_wav,
+                           samplerate=model.samplerate)
+
+                def codificar(base):
                     wav_path = os.path.join(pasta, f"{base}.wav")
-                    save_audio(fonte, wav_path,
-                               samplerate=self.model.samplerate)
-                    if base == "voz":
-                        voz_wav = wav_path
+                    if base != "voz":
+                        save_audio(faixas[base], wav_path,
+                                   samplerate=model.samplerate)
+                    # 160k: baixa 37% mais rapido que os 256k de antes
                     subprocess.run(
                         ["ffmpeg", "-y", "-v", "error", "-i", wav_path,
-                         "-codec:a", "libmp3lame", "-b:a", "256k",
+                         "-codec:a", "libmp3lame", "-b:a", "160k",
                          f"{destino}/{base}.mp3"], check=True)
-                    prontos.append(base)
-                    gravar_status(job_id, "separando", prontos)
+                    return base
+
+                # voz primeiro sozinha (ja da pra ouvir), resto em paralelo
+                prontos.append(codificar("voz"))
+                gravar_status(job_id, "separando", prontos)
+                restantes = [n for n in saidas if n != "voz"]
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    for base in ex.map(codificar, restantes):
+                        prontos.append(base)
+                        gravar_status(job_id, "separando", prontos)
+                print(f"[tempos] modo={modo} trilhas em "
+                      f"{time.time() - t0:.1f}s")
                 gravar_status(job_id, "letra", prontos)
                 try:
                     letra = self.transcrever(voz_wav)
@@ -102,6 +151,8 @@ class Separador:
                     json.dump(letra, f, ensure_ascii=False)
                 prontos.append("letra")
                 gravar_status(job_id, "pronto", prontos)
+                print(f"[tempos] modo={modo} total com letra "
+                      f"{time.time() - t0:.1f}s")
         except Exception as e:  # noqa: BLE001
             gravar_status(job_id, "erro", prontos, str(e)[:300])
             raise
@@ -111,7 +162,8 @@ class Separador:
             import whisper
             self.whisper = whisper.load_model("small", device="cuda")
         resultado = self.whisper.transcribe(
-            voz_wav, language="pt", fp16=True)
+            voz_wav, language="pt", fp16=True, temperature=0,
+            condition_on_previous_text=False)
         letra = []
         for s in resultado["segments"]:
             texto = s["text"].strip()
@@ -131,16 +183,21 @@ def conferir_senha(x_senha):
 
 
 @web.post("/trabalho")
-async def criar_trabalho(arquivo: UploadFile,
+async def criar_trabalho(request: Request,
                          x_senha: str = Header(default="")):
     conferir_senha(x_senha)
+    form = await request.form()
+    arquivo = form["arquivo"]
+    modo = str(form.get("modo", "banda"))
+    if modo not in MODOS:
+        modo = "banda"
     dados = await arquivo.read()
     if len(dados) > 90 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Arquivo maior que 30 MB.")
+        raise HTTPException(status_code=413, detail="Arquivo maior que 90 MB.")
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
-    Separador().separar_trabalho.spawn(job_id, dados)
-    return {"id": job_id}
+    Separador().separar_trabalho.spawn(job_id, dados, modo)
+    return {"id": job_id, "modo": modo}
 
 
 @web.get("/trabalho/{job_id}")
