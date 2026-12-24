@@ -13,3 +13,14 @@ Publicar: `modal deploy app.py` (precisa de `modal` e `fastapi` no
 ambiente local). O app Android chama o endpoint com a senha e recebe um
 ZIP com as 6 trilhas. GPU T4, no máximo 1 container, desliga 30 s depois
 do uso pra não gastar crédito à toa.
+
+## Cifra (motor BTC, v0.19)
+
+A cifra vem do BTC (Bi-directional Transformer for Chord Recognition,
+Park et al., ISMIR 2019 — github.com/jayg996/BTC-ISMIR19), rodando em
+paralelo com a separação e também sozinho no `POST /cifra` (CPU, sem
+reseparar). Código MIT (ver `btc/LICENSE-BTC`); os pesos foram treinados
+em corpora de pesquisa e são de **uso não comercial** — o Ouvir MP3 é
+ferramenta pessoal. Os pesos não ficam neste repo: a imagem baixa e
+confere o sha256. Se o BTC falhar, a separação termina normal e o app
+mantém a cifra do motor local.

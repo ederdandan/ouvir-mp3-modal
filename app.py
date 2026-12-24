@@ -14,13 +14,20 @@ volume = modal.Volume.from_name("ouvir-mp3-trabalhos", create_if_missing=True)
 
 imagem = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("ffmpeg")
-    .pip_install("numpy", "torch", "torchaudio", "demucs",
+    .apt_install("ffmpeg", "curl")
+    .pip_install("numpy", "torch", "torchaudio", "demucs", "librosa",
                  "openai-whisper", "yt-dlp", "fastapi[standard]", "python-multipart")
     .run_commands(
         "python -c \"from demucs.pretrained import get_model; get_model('htdemucs_6s'); get_model('htdemucs')\"",
         "python -c \"import whisper; whisper.load_model('small')\"",
+        # Pesos do BTC (uso nao comercial, ver btc_cifra.py): baixados na
+        # imagem, fora do repo, com sha256 conferido.
+        "curl -sL https://raw.githubusercontent.com/jayg996/BTC-ISMIR19/master/test/btc_model_large_voca.pt"
+        " -o /root/btc_model_large_voca.pt"
+        " && echo '1673d23f8f9a55ae7f9e8b80a51da616debb22675b8d8b67ea6ce0ef37b0ab51  /root/btc_model_large_voca.pt'"
+        " | sha256sum -c -",
     )
+    .add_local_python_source("btc_cifra", "btc")
 )
 
 NOMES = {"vocals": "voz", "drums": "bateria", "bass": "baixo",
@@ -39,11 +46,14 @@ EXTRAS = ["pad", "piano-gerado", "baixo-gerado", "bateria-gerada",
           "segunda-voz", "terca-voz", "voz-grave", "voz-aguda"]
 
 
-def gravar_status(job_id, fase, prontos, erro=""):
+def gravar_status(job_id, fase, prontos, erro="", extras=None):
     pasta = f"/trabalhos/{job_id}"
     os.makedirs(pasta, exist_ok=True)
+    status = {"fase": fase, "prontos": prontos, "erro": erro}
+    if extras:
+        status.update(extras)
     with open(f"{pasta}/status.json", "w") as f:
-        json.dump({"fase": fase, "prontos": prontos, "erro": erro}, f)
+        json.dump(status, f)
     volume.commit()
 
 
@@ -79,6 +89,22 @@ class Separador:
         model = self.modelo(nome_modelo)
         prontos = []
         t0 = time.time()
+        # Cifra BTC em paralelo com a separacao: nao atrasa as trilhas
+        # nem segura o play. Se falhar, o app mantem a cifra local.
+        import threading
+
+        from btc_cifra import cifrar_audio
+
+        resultado_cifra = {}
+
+        def _cifrar():
+            try:
+                resultado_cifra["cifra"] = cifrar_audio(dados)
+            except Exception as e:  # noqa: BLE001
+                resultado_cifra["erro"] = str(e)[:200]
+
+        fio_cifra = threading.Thread(target=_cifrar, daemon=True)
+        fio_cifra.start()
         try:
             gravar_status(job_id, "separando", prontos)
             with tempfile.TemporaryDirectory() as pasta:
@@ -150,7 +176,22 @@ class Separador:
                 with open(f"{destino}/letra.json", "w") as f:
                     json.dump(letra, f, ensure_ascii=False)
                 prontos.append("letra")
-                gravar_status(job_id, "pronto", prontos)
+                # espera a cifra so ate aqui (trilhas e letra ja prontas);
+                # estourando o teto, termina sem cifra em vez de travar
+                fio_cifra.join(timeout=120)
+                extras = {}
+                if "cifra" in resultado_cifra:
+                    with open(f"{destino}/cifra.json", "w") as f:
+                        json.dump(resultado_cifra["cifra"], f,
+                                  ensure_ascii=False)
+                    prontos.append("cifra")
+                    print(f"[tempos] cifra BTC em "
+                          f"{resultado_cifra['cifra']['tempo_s']}s "
+                          f"(paralela a separacao)")
+                else:
+                    extras["cifra_erro"] = resultado_cifra.get(
+                        "erro", "cifra demorou demais")
+                gravar_status(job_id, "pronto", prontos, extras=extras)
                 print(f"[tempos] modo={modo} total com letra "
                       f"{time.time() - t0:.1f}s")
         except Exception as e:  # noqa: BLE001
@@ -215,7 +256,7 @@ async def ver_trabalho(job_id: str, x_senha: str = Header(default="")):
 async def baixar(job_id: str, nome: str,
                  x_senha: str = Header(default="")):
     conferir_senha(x_senha)
-    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json", "musica.mp3", "conferencia.json"] + [f"{n}.mp3" for n in EXTRAS]:
+    if nome not in [f"{n}.mp3" for n in ORDEM] + ["letra.json", "musica.mp3", "conferencia.json", "cifra.json"] + [f"{n}.mp3" for n in EXTRAS]:
         raise HTTPException(status_code=404, detail="Arquivo invalido.")
     volume.reload()
     caminho = f"/trabalhos/{job_id}/{nome}"
@@ -547,4 +588,43 @@ async def criar_conferencia(request: Request,
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
     conferir_cifra.spawn(job_id, dados, acordes)
+    return {"id": job_id}
+
+
+# ---------- cifra nova (BTC), sem reseparar ----------
+
+@app.function(image=imagem, timeout=300, volumes={"/trabalhos": volume})
+def cifrar_trabalho(job_id: str, dados: bytes):
+    """So a cifra, em CPU (sem GPU): projeto antigo ganha a cifra nova
+    sem reseparar as trilhas."""
+    from btc_cifra import cifrar_audio
+
+    prontos = []
+    try:
+        gravar_status(job_id, "cifrando", prontos)
+        cifra = cifrar_audio(dados)
+        destino = f"/trabalhos/{job_id}"
+        os.makedirs(destino, exist_ok=True)
+        with open(f"{destino}/cifra.json", "w") as f:
+            json.dump(cifra, f, ensure_ascii=False)
+        prontos.append("cifra")
+        print(f"[tempos] cifra BTC (so cifra) em {cifra['tempo_s']}s")
+        gravar_status(job_id, "pronto", prontos)
+    except Exception as e:  # noqa: BLE001
+        gravar_status(job_id, "erro", prontos, str(e)[:300])
+        raise
+
+
+@web.post("/cifra")
+async def criar_cifra(request: Request,
+                      x_senha: str = Header(default="")):
+    conferir_senha(x_senha)
+    form = await request.form()
+    arquivo = form["arquivo"]
+    dados = await arquivo.read()
+    if len(dados) > 90 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Arquivo maior que 90 MB.")
+    job_id = uuid.uuid4().hex[:16]
+    gravar_status(job_id, "na fila", [])
+    cifrar_trabalho.spawn(job_id, dados)
     return {"id": job_id}
