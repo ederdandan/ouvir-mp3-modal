@@ -43,6 +43,7 @@ MODOS = {
     "banda": ("htdemucs_6s",
               ["voz", "bateria", "baixo", "guitarra", "piano", "outros"]),
 }
+INSTRUMENTOS_VALIDOS = ORDEM[:]  # voz,bateria,baixo,guitarra,piano,outros,cordas,acompanhamento,resto
 EXTRAS = ["pad", "piano-gerado", "baixo-gerado", "bateria-gerada",
           "segunda-voz", "terca-voz", "voz-grave", "voz-aguda"]
 
@@ -76,7 +77,8 @@ class Separador:
 
     @modal.method()
     def separar_trabalho(self, job_id: str, dados: bytes,
-                         modo: str = "banda"):
+                         modo: str = "banda", instrumentos: str = "",
+                         hifi: bool = False):
         import tempfile
         from concurrent.futures import ThreadPoolExecutor
 
@@ -86,7 +88,16 @@ class Separador:
 
         if modo not in MODOS:
             modo = "banda"
-        nome_modelo, saidas = MODOS[modo]
+        pedidos = [n.strip() for n in (instrumentos or "").split(",")
+                   if n.strip() in INSTRUMENTOS_VALIDOS]
+        # ordem canonica, sem repetir
+        pedidos = [n for n in ORDEM if n in pedidos]
+        if pedidos:
+            # personalizado: modelo de 6 trilhas calcula tudo numa
+            # passada e entregamos so o que foi pedido
+            nome_modelo, saidas = "htdemucs_6s", pedidos
+        else:
+            nome_modelo, saidas = MODOS[modo]
         model = self.modelo(nome_modelo)
         prontos = []
         t0 = time.time()
@@ -120,26 +131,33 @@ class Separador:
                 with torch.no_grad():
                     fontes = apply_model(
                         model, wav[None].cuda(), device="cuda",
-                        overlap=0.1 if modo == "voz-violao" else 0.25,
+                        overlap=0.1 if (modo == "voz-violao"
+                                        and not pedidos) else 0.25,
                         progress=False)[0].cpu()
                 fontes = fontes * ref.std() + ref.mean()
                 por_nome = {NOMES[n]: f
                             for f, n in zip(fontes, model.sources)}
-                if modo == "voz-violao":
+                if pedidos or nome_modelo == "htdemucs_6s":
+                    # todas as derivadas disponiveis; entrega so saidas
+                    faixas = {
+                        "voz": por_nome["voz"],
+                        "bateria": por_nome["bateria"],
+                        "baixo": por_nome["baixo"],
+                        "guitarra": por_nome["guitarra"],
+                        "piano": por_nome["piano"],
+                        "outros": por_nome["outros"],
+                        "cordas": por_nome["guitarra"] + por_nome["outros"],
+                        "resto": (por_nome["bateria"] + por_nome["baixo"]
+                                  + por_nome["piano"]),
+                        "acompanhamento": sum(
+                            f for n, f in por_nome.items() if n != "voz"),
+                    }
+                else:  # voz-violao no modelo de 4 fontes
                     faixas = {
                         "voz": por_nome["voz"],
                         "acompanhamento": sum(
                             f for n, f in por_nome.items() if n != "voz"),
                     }
-                elif modo == "voz-cordas":
-                    faixas = {
-                        "voz": por_nome["voz"],
-                        "cordas": por_nome["guitarra"] + por_nome["outros"],
-                        "resto": (por_nome["bateria"] + por_nome["baixo"]
-                                  + por_nome["piano"]),
-                    }
-                else:
-                    faixas = {n: por_nome[n] for n in saidas}
                 destino = f"/trabalhos/{job_id}"
                 os.makedirs(destino, exist_ok=True)
                 voz_wav = os.path.join(pasta, "voz.wav")
@@ -151,16 +169,18 @@ class Separador:
                     if base != "voz":
                         save_audio(faixas[base], wav_path,
                                    samplerate=model.samplerate)
-                    # 160k: baixa 37% mais rapido que os 256k de antes
+                    # padrao 160k (rapido); HI-FI 320k (qualidade maxima)
                     subprocess.run(
                         ["ffmpeg", "-y", "-v", "error", "-i", wav_path,
-                         "-codec:a", "libmp3lame", "-b:a", "160k",
+                         "-codec:a", "libmp3lame",
+                         "-b:a", "320k" if hifi else "160k",
                          f"{destino}/{base}.mp3"], check=True)
                     return base
 
-                # voz primeiro sozinha (ja da pra ouvir), resto em paralelo
-                prontos.append(codificar("voz"))
-                gravar_status(job_id, "separando", prontos)
+                # voz primeiro sozinha (se pedida), resto em paralelo
+                if "voz" in saidas:
+                    prontos.append(codificar("voz"))
+                    gravar_status(job_id, "separando", prontos)
                 restantes = [n for n in saidas if n != "voz"]
                 with ThreadPoolExecutor(max_workers=3) as ex:
                     for base in ex.map(codificar, restantes):
@@ -241,13 +261,20 @@ async def criar_trabalho(request: Request,
     modo = str(form.get("modo", "banda"))
     if modo not in MODOS:
         modo = "banda"
+    instrumentos = str(form.get("instrumentos", "") or "")
+    pedidos = [n.strip() for n in instrumentos.split(",")
+               if n.strip() in INSTRUMENTOS_VALIDOS]
+    pedidos = [n for n in ORDEM if n in pedidos]
+    hifi = str(form.get("hifi", "0")).strip().lower() in ("1", "true", "sim")
     dados = await arquivo.read()
     if len(dados) > 90 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Arquivo maior que 90 MB.")
     job_id = uuid.uuid4().hex[:16]
     gravar_status(job_id, "na fila", [])
-    Separador().separar_trabalho.spawn(job_id, dados, modo)
-    return {"id": job_id, "modo": modo}
+    Separador().separar_trabalho.spawn(
+        job_id, dados, modo, ",".join(pedidos), hifi)
+    return {"id": job_id, "modo": modo,
+            "instrumentos": pedidos, "hifi": hifi}
 
 
 @web.get("/trabalho/{job_id}")
