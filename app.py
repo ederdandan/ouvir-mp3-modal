@@ -8,6 +8,7 @@ import uuid
 
 import modal
 from fastapi import FastAPI, Header, HTTPException, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 
 app = modal.App("ouvir-mp3-separador")
 volume = modal.Volume.from_name("ouvir-mp3-trabalhos", create_if_missing=True)
@@ -215,6 +216,14 @@ class Separador:
 
 
 web = FastAPI()
+web.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://ederdandan.github.io",
+                   "http://localhost:8000", "http://127.0.0.1:8000",
+                   "http://localhost:8765", "http://127.0.0.1:8765"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["x-senha", "content-type"],
+)
 
 
 def conferir_senha(x_senha):
